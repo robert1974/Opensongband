@@ -1,0 +1,376 @@
+import json
+import os
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Tuple
+from urllib.parse import urlparse
+
+from opensongband import OpenSongBandBridge
+
+HOST = "0.0.0.0"
+PORT = 8765
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "index.html"
+
+bridge = OpenSongBandBridge()
+
+
+def get_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+class BandmateHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, status_code: int, html_text: str) -> None:
+        body = html_text.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> Tuple[bool, Dict[str, Any]]:
+        length_header = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_header)
+        except ValueError:
+            return False, {"error": "Invalid Content-Length"}
+        if length < 0 or length > 2_000_000:
+            return False, {"error": "Request body size out of range"}
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return False, {"error": "JSON payload must be an object"}
+            return True, parsed
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return False, {"error": f"Invalid JSON: {exc}"}
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            if not INDEX_FILE.exists():
+                self._send_html(
+                    500,
+                    "<h1>Missing index.html</h1><p>Place index.html in the same folder as bandmate_app.py.</p>",
+                )
+                return
+            self._send_html(200, INDEX_FILE.read_text(encoding="utf-8"))
+            return
+
+        if path == "/api/state":
+            self._send_json(200, bridge.snapshot())
+            return
+
+        if path == "/api/health":
+            self._send_json(200, {"status": "ok", "port": PORT})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        ok, data = self._read_json_body()
+        if not ok:
+            self._send_json(400, data)
+            return
+
+        if path == "/api/state":
+            updated = bridge.update(data)
+            self._send_json(200, updated)
+            return
+
+        if path == "/api/sync":
+            try:
+                updated = bridge.sync_from_opensongapp(data.get("opensong_url"))
+                self._send_json(200, updated)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/bandmate/cue":
+            state = bridge.snapshot()
+            prompt_note = str(data.get("note", "")).strip()
+            cue_text = (
+                f"Bandmate AI Cue -> Song: {state['song_title']} | Key: {state['key']} | "
+                f"Tempo: {state['tempo_bpm']} BPM"
+            )
+            if prompt_note:
+                cue_text += f" | Note: {prompt_note}"
+            self._send_json(200, {"cue": cue_text, "state": state})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        print(f"[BandmateAI] {self.address_string()} - {format % args}")
+
+
+def main() -> None:
+    os.chdir(BASE_DIR)
+    server = ThreadingHTTPServer((HOST, PORT), BandmateHandler)
+    lan_ip = get_lan_ip()
+    print(f"Bandmate AI + OpenSongBand running:")
+    print(f"  Local:   http://localhost:{PORT}")
+    print(f"  Network: http://{lan_ip}:{PORT}")
+    print("Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bandmate AI &amp; OpenSongBand</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 16px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 1.35rem; }
+    .badge {
+      font-size: 0.85rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.15);
+      color: var(--ok);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 12px; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    input, textarea, button {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      padding: 9px 11px;
+      font-size: 0.95rem;
+    }
+    textarea {
+      min-height: 170px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.45;
+    }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      font-weight: 700;
+      cursor: pointer;
+      border: none;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    .row > button { flex: 1 1 180px; }
+    .cue-box {
+      margin-top: 10px;
+      padding: 12px;
+      border-radius: 8px;
+      background: #0b1220;
+      border: 1px dashed var(--border);
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+    }
+    .muted { color: var(--muted); font-size: 0.85rem; margin: 6px 0 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card header">
+      <div>
+        <h1>Bandmate AI + OpenSongBand</h1>
+        <p class="muted">Live stage state &amp; chord bridge on port 8765</p>
+      </div>
+      <span id="statusBadge" class="badge">Connected</span>
+    </div>
+
+    <div class="card">
+      <div class="grid">
+        <div>
+          <label for="songTitle">Song Title</label>
+          <input id="songTitle" type="text" />
+        </div>
+        <div>
+          <label for="songKey">Key</label>
+          <input id="songKey" type="text" />
+        </div>
+        <div>
+          <label for="tempoBpm">Tempo (BPM)</label>
+          <input id="tempoBpm" type="number" min="30" max="300" />
+        </div>
+        <div>
+          <label for="opensongUrl">OpenSongApp Web URL (Optional)</label>
+          <input id="opensongUrl" type="text" placeholder="http://192.168.x.x:8080" />
+        </div>
+      </div>
+
+      <div style="margin-top: 12px;">
+        <label for="lyricsChords">Chords / Lyrics / Stage Notes</label>
+        <textarea id="lyricsChords"></textarea>
+      </div>
+
+      <div class="row">
+        <button id="saveBtn" type="button">Push State to Band</button>
+        <button id="syncBtn" class="secondary" type="button">Pull from OpenSongApp</button>
+      </div>
+      <p id="feedback" class="muted"></p>
+    </div>
+
+    <div class="card">
+      <label for="cueNote">Bandmate AI Groove / Arrangement Note</label>
+      <input id="cueNote" type="text" placeholder="e.g., Half-time shuffle intro, drop out on bar 9" />
+      <div class="row">
+        <button id="cueBtn" class="secondary" type="button">Generate Bandmate AI Cue</button>
+      </div>
+      <div id="cueOutput" class="cue-box">No cue generated yet.</div>
+    </div>
+  </div>
+
+  <script>
+    const els = {
+      status: document.getElementById("statusBadge"),
+      songTitle: document.getElementById("songTitle"),
+      songKey: document.getElementById("songKey"),
+      tempoBpm: document.getElementById("tempoBpm"),
+      opensongUrl: document.getElementById("opensongUrl"),
+      lyricsChords: document.getElementById("lyricsChords"),
+      cueNote: document.getElementById("cueNote"),
+      cueOutput: document.getElementById("cueOutput"),
+      feedback: document.getElementById("feedback"),
+    };
+
+    let editing = false;
+
+    function applyState(s) {
+      if (editing) return;
+      els.songTitle.value = s.song_title || "";
+      els.songKey.value = s.key || "";
+      els.tempoBpm.value = s.tempo_bpm || 120;
+      els.opensongUrl.value = s.opensong_url || "";
+      els.lyricsChords.value = s.lyrics_and_chords || "";
+    }
+
+    async function refreshState() {
+      try {
+        const res = await fetch("/api/state", { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        els.status.textContent = "Connected";
+        applyState(data);
+      } catch (err) {
+        els.status.textContent = "Offline";
+      }
+    }
+
+    for (const input of [els.songTitle, els.songKey, els.tempoBpm, els.opensongUrl, els.lyricsChords]) {
+      input.addEventListener("focus", () => { editing = true; });
+      input.addEventListener("blur", () => { editing = false; });
+    }
+
+    document.getElementById("saveBtn").addEventListener("click", async () => {
+      editing = false;
+      const res = await fetch("/api/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_title: els.songTitle.value,
+          key: els.songKey.value,
+          tempo_bpm: Number(els.tempoBpm.value || 120),
+          opensong_url: els.opensongUrl.value,
+          lyrics_and_chords: els.lyricsChords.value,
+        }),
+      });
+      const data = await res.json();
+      applyState(data);
+      els.feedback.textContent = "Updated band state.";
+    });
+
+    document.getElementById("syncBtn").addEventListener("click", async () => {
+      editing = false;
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ opensong_url: els.opensongUrl.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        els.feedback.textContent = data.error || "Sync failed.";
+        return;
+      }
+      applyState(data);
+      els.feedback.textContent = "Synced from OpenSongApp.";
+    });
+
+    document.getElementById("cueBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/bandmate/cue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note: els.cueNote.value }),
+      });
+      const data = await res.json();
+      els.cueOutput.textContent = data.cue || JSON.stringify(data, null, 2);
+    });
+
+    refreshState();
+    setInterval(refreshState, 2000);
+  </script>
+</body>
+</html>
+
+
